@@ -463,83 +463,82 @@ def render_insights(df):
 # ==========================================
 # 7. FORECASTING & MACHINE LEARNING (PROPHET)
 # ==========================================
-@st.cache_resource
-def train_prophet_model(daily_sales):
-    from prophet import Prophet
-    # Initialize and train the model only once
-    m = Prophet(yearly_seasonality=False, daily_seasonality=False)
-    m.fit(daily_sales)
-    return m
+@st.cache_data(show_spinner=False)
+def run_forecast(daily, weekly):
+    """Tests every model on recent history and forecasts with the best one."""
+    import forecasting
+    if weekly:
+        return forecasting.choose_and_forecast_weekly(daily)
+    return forecasting.choose_and_forecast(daily)
+
+
 def render_forecasting(df):
+    import forecasting
+    import plotly.graph_objects as go
     st.header("📈 Predictive Sales Forecasting")
-    st.markdown("Utilizing Prophet time-series modeling to project 30-day performance based on weekly seasonality and historical trends.")
-    
+    st.markdown("The app tests several models on the most recent part of your data and uses the one with the lowest error.")
+
     if "order_date" not in df.columns or "sales" not in df.columns:
         st.warning("Forecasting requires 'order_date' and 'sales' columns.")
         return
-        
-    # Prepare data for Prophet (requires columns named 'ds' and 'y')
-    daily_sales = df.groupby(df['order_date'].dt.date)['sales'].sum().reset_index()
-    daily_sales.columns = ['ds', 'y']
-    daily_sales['ds'] = pd.to_datetime(daily_sales['ds'])
-    daily_sales = daily_sales.sort_values('ds')
-    
-    if len(daily_sales) < 30:
-        st.warning("Not enough historical data for a reliable ML forecast (minimum 30 days required).")
-        return
-        
-    with st.spinner("Loading Prophet time-series model..."):
-        # Pulls the trained model from cache instantly!
-        m = train_prophet_model(daily_sales)
-        
-        # Predict the next 30 days
-        future = m.make_future_dataframe(periods=30)
-        forecast = m.predict(future)
-        
-        # Setup the plot
-        import plotly.graph_objects as go
-        fig = go.Figure()
-        t = THEMES[st.session_state.theme]
-        
-        # Historical Data
-        fig.add_trace(go.Scatter(x=daily_sales['ds'], y=daily_sales['y'], mode='markers', name='Actual Sales', marker=dict(color=t['primary'], size=6, opacity=0.5)))
-        
-        # Prophet Trend Line
-        fig.add_trace(go.Scatter(x=forecast['ds'], y=forecast['yhat'], mode='lines', name='Prophet Forecast', line=dict(color=t['secondary'], width=3)))
-        
-        # Confidence Intervals
-        fig.add_trace(go.Scatter(
-            x=pd.concat([forecast['ds'], forecast['ds'][::-1]]),
-            y=pd.concat([forecast['yhat_upper'], forecast['yhat_lower'][::-1]]),
-            fill='toself', fillcolor=t['primary'], opacity=0.1,
-            line=dict(color='rgba(255,255,255,0)'), hoverinfo="skip", showlegend=False, name='Confidence Interval'
-        ))
-        
-        fig.update_layout(
-            template=t['plotly_template'], 
-            height=450, plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
-            margin=dict(l=20, r=50, t=60, b=80), font=dict(color=t['text_secondary']), 
-            
-            # 🛠️ THE FIX: Explicitly setting the font color inside the legend
-            legend=dict(
-                orientation="h", yanchor="bottom", y=1.05, xanchor="center", x=0.5,
-                font=dict(color=t['text_primary']) 
-            ),
-            
-            xaxis=dict(
-                showgrid=False, showline=True, linecolor=t['border'], linewidth=1, 
-                color=t['text_secondary'], tickfont=dict(color=t['text_secondary']) 
-            ),
-            yaxis=dict(
-                showgrid=True, gridcolor=t['border'], showline=True, linecolor=t['border'], linewidth=1, 
-                color=t['text_secondary'], tickfont=dict(color=t['text_secondary']) 
-            )
-        )
 
-        st.plotly_chart(fig, use_container_width=True)
-        
-        future_val = forecast.iloc[-1]['yhat']
-        st.info(f"**ML Projection Insight**: Based on detected seasonal patterns and historical trends, the model projects sales to normalize around **${future_val:,.2f}** per day by the end of the next 30-day cycle.")
+    daily = forecasting.prepare_daily(df)
+    if len(daily) < forecasting.MIN_DAYS:
+        st.warning(f"Not enough history for a forecast (minimum {forecasting.MIN_DAYS} days).")
+        return
+
+    view = st.radio("Forecast level", ["Weekly (more reliable)", "Daily (noisy)"], horizontal=True)
+    weekly = view.startswith("Weekly")
+    try:
+        with st.spinner("Testing models on your recent data..."):
+            res = run_forecast(daily, weekly)
+    except ValueError as e:
+        st.warning(str(e))
+        return
+
+    hist = res["history"] if weekly else daily
+    fc = res["forecast"]
+    unit = "week" if weekly else "day"
+    t = THEMES[st.session_state.theme]
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=hist.index, y=hist.values, mode="lines" if weekly else "markers",
+                             name="Actual sales", line=dict(color=t['primary']),
+                             marker=dict(color=t['primary'], size=6, opacity=0.5)))
+    fig.add_trace(go.Scatter(x=fc["ds"], y=fc["yhat"], mode="lines", name=f"Forecast ({res['best']})",
+                             line=dict(color=t['secondary'], width=3)))
+    fig.add_trace(go.Scatter(x=pd.concat([fc["ds"], fc["ds"][::-1]]),
+                             y=pd.concat([fc["upper"], fc["lower"][::-1]]),
+                             fill="toself", fillcolor=t['primary'], opacity=0.1,
+                             line=dict(color="rgba(255,255,255,0)"), hoverinfo="skip",
+                             showlegend=False, name="Likely range"))
+    fig.update_layout(
+        template=t['plotly_template'], height=450, plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
+        margin=dict(l=20, r=50, t=60, b=80), font=dict(color=t['text_secondary']),
+        legend=dict(orientation="h", yanchor="bottom", y=1.05, xanchor="center", x=0.5,
+                    font=dict(color=t['text_primary'])),
+        xaxis=dict(showgrid=False, showline=True, linecolor=t['border'], linewidth=1,
+                   color=t['text_secondary'], tickfont=dict(color=t['text_secondary'])),
+        yaxis=dict(showgrid=True, gridcolor=t['border'], showline=True, linecolor=t['border'], linewidth=1,
+                   color=t['text_secondary'], tickfont=dict(color=t['text_secondary'])),
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+    best_err = res["scores"].get(res["best"])
+    total = fc["yhat"].sum()
+    msg = f"**Forecast:** about **${total:,.0f}** in total over the next {len(fc)} {unit}s, using **{res['best']}**."
+    if best_err == best_err and best_err is not None:
+        msg += (f" On past data this model was off by about **{best_err:.0%}** (WAPE, average of "
+                f"{res['folds_used']} tests). Treat the forecast as a guide, not a promise.")
+    else:
+        msg += " There was not enough history to test accuracy."
+    st.info(msg)
+
+    if res["scores"]:
+        with st.expander("How the model was chosen"):
+            st.caption("Each model forecast a recent period it had not seen. Lower error is better (WAPE = total error / total sales).")
+            table = pd.DataFrame({"Model": list(res["scores"]), "Error (WAPE)": [f"{v:.1%}" for v in res["scores"].values()]})
+            st.dataframe(table.sort_values("Error (WAPE)"), hide_index=True, use_container_width=True)
 
 # ==========================================
 # 8. CUSTOMER RISK & RFM ANALYSIS
@@ -1062,7 +1061,7 @@ This dashboard is a fully integrated data science environment built to transform
 </div>
 <div class="feature-grid">
 <div class="feature-card" style="animation: fadeSlideUp 0.8s ease 0.3s both;"><div class="feature-icon">🧠</div><div class="feature-title">Generative AI Insights</div><div class="feature-desc">Google Gemini analyzes your raw CSVs in real-time to output actionable, C-suite level executive summaries.</div></div>
-<div class="feature-card" style="animation: fadeSlideUp 0.8s ease 0.4s both;"><div class="feature-icon">📈</div><div class="feature-title">Prophet Forecasting</div><div class="feature-desc">Advanced machine learning detects weekly seasonality to project highly accurate 30-day revenue models.</div></div>
+<div class="feature-card" style="animation: fadeSlideUp 0.8s ease 0.4s both;"><div class="feature-icon">📈</div><div class="feature-title">Smart Forecasting</div><div class="feature-desc">Tests several models on your recent data, picks the best, and shows how accurate it was.</div></div>
 <div class="feature-card" style="animation: fadeSlideUp 0.8s ease 0.5s both;"><div class="feature-icon">⚠️</div><div class="feature-title">Anomaly Detection</div><div class="feature-desc">Scikit-Learn's Isolation Forests monitor your data continuously to flag catastrophic drops or suspicious spikes.</div></div>
 <div class="feature-card" style="animation: fadeSlideUp 0.8s ease 0.6s both;"><div class="feature-icon">🎯</div><div class="feature-title">Customer RFM Risk</div><div class="feature-desc">Automatically categorizes users by Recency, Frequency, and Monetary value to instantly identify churn risk.</div></div>
 </div>
